@@ -74,11 +74,26 @@ Future<Uint8List> buildInvoicePdf({
   required List<InvoiceItem> items,
   required List<Payment> payments,
 }) async {
-  final regularData =
-      await rootBundle.load('assets/fonts/NotoSans-Regular.ttf');
-  final boldData = await rootBundle.load('assets/fonts/NotoSans-Bold.ttf');
-  final regular = pw.Font.ttf(regularData);
-  final bold = pw.Font.ttf(boldData);
+  // Static Noto Sans must be present (Codemagic fetches them; or commit under assets/fonts/).
+  // Missing assets throw FlutterError — surface a clear message instead of silent tofu boxes.
+  late final pw.Font regular;
+  late final pw.Font bold;
+  try {
+    final regularData =
+        await rootBundle.load('assets/fonts/NotoSans-Regular.ttf');
+    final boldData = await rootBundle.load('assets/fonts/NotoSans-Bold.ttf');
+    if (regularData.lengthInBytes < 1000 || boldData.lengthInBytes < 1000) {
+      throw StateError('Font files are empty or truncated');
+    }
+    regular = pw.Font.ttf(regularData);
+    bold = pw.Font.ttf(boldData);
+  } catch (e) {
+    throw StateError(
+      'PDF fonts missing. Expected assets/fonts/NotoSans-Regular.ttf and '
+      'NotoSans-Bold.ttf (static TTFs). Codemagic should fetch them on build. '
+      'Original error: $e',
+    );
+  }
 
   final doc = pw.Document(
     theme: pw.ThemeData.withFont(base: regular, bold: bold),
@@ -226,6 +241,12 @@ Future<Uint8List> buildInvoicePdf({
             fontWeight: pw.FontWeight.bold,
             color: ink,
           ),
+        ),
+        // Temporary font-check line — remove after confirming ₦ + diacritics on device
+        pw.SizedBox(height: 4),
+        pw.Text(
+          'Font check: ₦ ẹ ọ ṣ ụ ń',
+          style: const pw.TextStyle(fontSize: 9, color: muted),
         ),
 
         pw.SizedBox(height: 28),
