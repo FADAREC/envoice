@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -16,6 +17,31 @@ PdfColor _parseAccent(String? hex) {
   final value = int.tryParse(h, radix: 16);
   if (value == null) return PdfColor.fromInt(0xFF111111);
   return PdfColor.fromInt(value);
+}
+
+/// Parsed bank lines from a JSON pay-to snapshot (or empty).
+List<Map<String, String>> parsePayToSnapshot(String? json) {
+  if (json == null || json.trim().isEmpty) return const [];
+  try {
+    final decoded = jsonDecode(json);
+    if (decoded is! List) return const [];
+    final out = <Map<String, String>>[];
+    for (final item in decoded) {
+      if (item is! Map) continue;
+      final name = '${item['bankName'] ?? ''}'.trim();
+      final accountName = '${item['accountName'] ?? ''}'.trim();
+      final number = '${item['accountNumber'] ?? ''}'.trim();
+      if (name.isEmpty && number.isEmpty) continue;
+      out.add({
+        'bankName': name,
+        'accountName': accountName,
+        'accountNumber': number,
+      });
+    }
+    return out;
+  } catch (_) {
+    return const [];
+  }
 }
 
 /// Client-facing status (never internal jargon like SENT).
@@ -74,8 +100,6 @@ Future<Uint8List> buildInvoicePdf({
   required List<InvoiceItem> items,
   required List<Payment> payments,
 }) async {
-  // Static Noto Sans must be present (Codemagic fetches them; or commit under assets/fonts/).
-  // Missing assets throw FlutterError — surface a clear message instead of silent tofu boxes.
   late final pw.Font regular;
   late final pw.Font bold;
   try {
@@ -119,10 +143,19 @@ Future<Uint8List> buildInvoicePdf({
   const muted = PdfColor.fromInt(0xFF4A4A4A);
   const line = PdfColor.fromInt(0xFFE8E8E8);
 
-  final hasBank = (business?.bankName != null &&
-          business!.bankName!.trim().isNotEmpty) ||
-      (business?.bankAccountNumber != null &&
-          business!.bankAccountNumber!.trim().isNotEmpty);
+  // Prefer frozen snapshot on the invoice; fall back to live profile bank fields.
+  var payTo = parsePayToSnapshot(invoice.payToSnapshot);
+  if (payTo.isEmpty) {
+    final n = business?.bankName?.trim() ?? '';
+    final an = business?.bankAccountName?.trim() ?? '';
+    final num = business?.bankAccountNumber?.trim() ?? '';
+    if (n.isNotEmpty || num.isNotEmpty) {
+      payTo = [
+        {'bankName': n, 'accountName': an, 'accountNumber': num},
+      ];
+    }
+  }
+  final hasBank = payTo.isNotEmpty;
 
   doc.addPage(
     pw.MultiPage(
@@ -241,12 +274,6 @@ Future<Uint8List> buildInvoicePdf({
             fontWeight: pw.FontWeight.bold,
             color: ink,
           ),
-        ),
-        // Temporary font-check line — remove after confirming ₦ + diacritics on device
-        pw.SizedBox(height: 4),
-        pw.Text(
-          'Font check: ₦ ẹ ọ ṣ ụ ń',
-          style: const pw.TextStyle(fontSize: 9, color: muted),
         ),
 
         pw.SizedBox(height: 28),
@@ -432,7 +459,7 @@ Future<Uint8List> buildInvoicePdf({
               crossAxisAlignment: pw.CrossAxisAlignment.start,
               children: [
                 pw.Text(
-                  'PAYMENT INSTRUCTIONS',
+                  'PAY TO',
                   style: pw.TextStyle(
                     fontSize: 8,
                     fontWeight: pw.FontWeight.bold,
@@ -440,47 +467,82 @@ Future<Uint8List> buildInvoicePdf({
                     color: muted,
                   ),
                 ),
-                pw.SizedBox(height: 8),
-                if (business?.bankName != null &&
-                    business!.bankName!.trim().isNotEmpty)
-                  pw.Text(
-                    business.bankName!,
-                    style: pw.TextStyle(
-                      fontSize: 11,
-                      fontWeight: pw.FontWeight.bold,
-                      color: ink,
-                    ),
-                  ),
-                if (business?.bankAccountName != null &&
-                    business!.bankAccountName!.trim().isNotEmpty)
-                  pw.Padding(
-                    padding: const pw.EdgeInsets.only(top: 3),
-                    child: pw.Text(
-                      business.bankAccountName!,
-                      style: const pw.TextStyle(fontSize: 10, color: ink),
-                    ),
-                  ),
-                if (business?.bankAccountNumber != null &&
-                    business!.bankAccountNumber!.trim().isNotEmpty)
-                  pw.Padding(
-                    padding: const pw.EdgeInsets.only(top: 3),
-                    child: pw.Text(
-                      business.bankAccountNumber!,
+                for (var i = 0; i < payTo.length; i++) ...[
+                  if (i > 0) pw.SizedBox(height: 12),
+                  pw.SizedBox(height: 8),
+                  if (payTo[i]['bankName']!.isNotEmpty)
+                    pw.Text(
+                      payTo[i]['bankName']!,
                       style: pw.TextStyle(
-                        fontSize: 12,
+                        fontSize: 11,
                         fontWeight: pw.FontWeight.bold,
-                        color: accent,
+                        color: ink,
                       ),
                     ),
-                  ),
+                  if (payTo[i]['accountName']!.isNotEmpty)
+                    pw.Padding(
+                      padding: const pw.EdgeInsets.only(top: 3),
+                      child: pw.Text(
+                        payTo[i]['accountName']!,
+                        style: const pw.TextStyle(fontSize: 10, color: ink),
+                      ),
+                    ),
+                  if (payTo[i]['accountNumber']!.isNotEmpty)
+                    pw.Padding(
+                      padding: const pw.EdgeInsets.only(top: 3),
+                      child: pw.Text(
+                        payTo[i]['accountNumber']!,
+                        style: pw.TextStyle(
+                          fontSize: 14,
+                          fontWeight: pw.FontWeight.bold,
+                          color: accent,
+                        ),
+                      ),
+                    ),
+                ],
                 pw.Padding(
-                  padding: const pw.EdgeInsets.only(top: 6),
+                  padding: const pw.EdgeInsets.only(top: 8),
                   child: pw.Text(
-                    'Use invoice ${invoice.number} as your transfer reference.',
+                    'Use invoice number ${invoice.number} as your payment reference.',
                     style: const pw.TextStyle(fontSize: 9, color: muted),
                   ),
                 ),
+                if (hasPartial)
+                  pw.Padding(
+                    padding: const pw.EdgeInsets.only(top: 4),
+                    child: pw.Text(
+                      'Balance due: ${formatMoney(balance, symbol: symbol)}',
+                      style: pw.TextStyle(
+                        fontSize: 10,
+                        fontWeight: pw.FontWeight.bold,
+                        color: ink,
+                      ),
+                    ),
+                  ),
               ],
+            ),
+          ),
+        ],
+
+        if (fullyPaid) ...[
+          pw.SizedBox(height: 28),
+          pw.Container(
+            width: double.infinity,
+            padding: const pw.EdgeInsets.all(14),
+            decoration: pw.BoxDecoration(
+              border: pw.Border.all(color: line, width: 1),
+              borderRadius: const pw.BorderRadius.all(pw.Radius.circular(6)),
+            ),
+            child: pw.Center(
+              child: pw.Text(
+                'PAID',
+                style: pw.TextStyle(
+                  fontSize: 16,
+                  fontWeight: pw.FontWeight.bold,
+                  letterSpacing: 2,
+                  color: accent,
+                ),
+              ),
             ),
           ),
         ],
