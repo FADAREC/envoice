@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:drift/drift.dart';
@@ -15,6 +16,7 @@ const kServiceDryClean = 'svc_dry_clean';
 
 @DriftDatabase(tables: [
   BusinessProfiles,
+  BankAccounts,
   Clients,
   Invoices,
   InvoiceItems,
@@ -31,7 +33,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.forTesting(QueryExecutor e) : super(e);
 
   @override
-  int get schemaVersion => 6;
+  int get schemaVersion => 7;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -61,6 +63,9 @@ class AppDatabase extends _$AppDatabase {
           }
           if (from < 6) {
             await _migrateToV6(m, from);
+          }
+          if (from < 7) {
+            await _migrateToV7(m);
           }
         },
         beforeOpen: (details) async {
@@ -161,6 +166,39 @@ FROM order_items;
     } catch (_) {}
   }
 
+  Future<void> _migrateToV7(Migrator m) async {
+    await m.createTable(bankAccounts);
+    try {
+      await m.addColumn(invoices, invoices.payToSnapshot);
+    } catch (_) {}
+    try {
+      await m.addColumn(orders, orders.payToSnapshot);
+    } catch (_) {}
+
+    // Copy legacy profile bank fields into a default BankAccounts row when NUBAN is valid.
+    final rows = await customSelect(
+      'SELECT bank_name, bank_account_name, bank_account_number '
+      'FROM business_profiles LIMIT 1',
+    ).get();
+    if (rows.isNotEmpty) {
+      final r = rows.first;
+      final name = r.read<String?>('bank_name')?.trim() ?? '';
+      final accountName = r.read<String?>('bank_account_name')?.trim() ?? '';
+      final raw = r.read<String?>('bank_account_number')?.trim() ?? '';
+      final number = raw.replaceAll(RegExp(r'[^0-9]'), '');
+      if (name.isNotEmpty && number.length == 10) {
+        await into(bankAccounts).insert(BankAccountsCompanion.insert(
+          id: const Uuid().v4(),
+          bankName: name,
+          accountName: accountName.isEmpty ? name : accountName,
+          accountNumber: number,
+          isDefault: const Value(true),
+          sortOrder: const Value(0),
+        ));
+      }
+    }
+  }
+
   static String normalizeNameKey(String name) => name.trim().toLowerCase();
 
   Future<void> _insertDefaultServices() async {
@@ -221,430 +259,151 @@ FROM order_items;
     }
   }
 
+  // --- Bank accounts -------------------------------------------------------
+
+  Future<List<BankAccount>> getBankAccounts() {
+    return (select(bankAccounts)
+          ..orderBy([
+            (t) => OrderingTerm.desc(t.isDefault),
+            (t) => OrderingTerm.asc(t.sortOrder),
+          ]))
+        .get();
+  }
+
+  Future<BankAccount?> getDefaultBankAccount() async {
+    final def = await (select(bankAccounts)
+          ..where((t) => t.isDefault.equals(true))
+          ..limit(1))
+        .getSingleOrNull();
+    if (def != null) return def;
+    return (select(bankAccounts)..limit(1)).getSingleOrNull();
+  }
+
+  /// JSON array of bank maps for pay-to snapshot (default account, or empty).
+  Future<String?> buildDefaultPayToSnapshotJson() async {
+    final accounts = await getBankAccounts();
+    if (accounts.isEmpty) return null;
+    final chosen = accounts.where((a) => a.isDefault).toList();
+    final list = (chosen.isEmpty ? accounts.take(1) : chosen).toList();
+    final payload = list
+        .map((a) => {
+              'bankName': a.bankName,
+              'accountName': a.accountName,
+              'accountNumber': a.accountNumber,
+            })
+        .toList();
+    return jsonEncode(payload);
+  }
+
+  Future<void> upsertBankAccount({
+    String? id,
+    required String bankName,
+    required String accountName,
+    required String accountNumber,
+    bool isDefault = false,
+    int sortOrder = 0,
+  }) async {
+    final trimmedName = bankName.trim();
+    final trimmedAccount = accountName.trim();
+    final digits = accountNumber.replaceAll(RegExp(r'[^0-9]'), '');
+    if (trimmedName.isEmpty || trimmedAccount.isEmpty) {
+      throw StateError('Bank name and account name are required');
+    }
+    if (digits.length != 10) {
+      throw StateError('Account number must be exactly 10 digits (NUBAN)');
+    }
+    final rowId = id ?? const Uuid().v4();
+    await transaction(() async {
+      if (isDefault) {
+        await (update(bankAccounts)).write(
+          const BankAccountsCompanion(isDefault: Value(false)),
+        );
+      }
+      await into(bankAccounts).insertOnConflictUpdate(BankAccountsCompanion(
+        id: Value(rowId),
+        bankName: Value(trimmedName),
+        accountName: Value(trimmedAccount),
+        accountNumber: Value(digits),
+        isDefault: Value(isDefault),
+        sortOrder: Value(sortOrder),
+        updatedAt: Value(DateTime.now()),
+      ));
+      // Keep legacy profile columns in sync with the default account.
+      if (isDefault) {
+        final profile = await getBusinessProfile();
+        if (profile != null) {
+          await (update(businessProfiles)..where((t) => t.id.equals(profile.id)))
+              .write(BusinessProfilesCompanion(
+            bankName: Value(trimmedName),
+            bankAccountName: Value(trimmedAccount),
+            bankAccountNumber: Value(digits),
+            updatedAt: Value(DateTime.now()),
+          ));
+        }
+      }
+    });
+  }
+
+  Future<void> deleteBankAccount(String id) async {
+    await (delete(bankAccounts)..where((t) => t.id.equals(id))).go();
+  }
+
+  Future<void> setDefaultBankAccount(String id) async {
+    await transaction(() async {
+      await (update(bankAccounts)).write(
+        const BankAccountsCompanion(isDefault: Value(false)),
+      );
+      await (update(bankAccounts)..where((t) => t.id.equals(id))).write(
+        BankAccountsCompanion(
+          isDefault: const Value(true),
+          updatedAt: Value(DateTime.now()),
+        ),
+      );
+      final acc = await (select(bankAccounts)..where((t) => t.id.equals(id)))
+          .getSingleOrNull();
+      if (acc != null) {
+        final profile = await getBusinessProfile();
+        if (profile != null) {
+          await (update(businessProfiles)..where((t) => t.id.equals(profile.id)))
+              .write(BusinessProfilesCompanion(
+            bankName: Value(acc.bankName),
+            bankAccountName: Value(acc.accountName),
+            bankAccountNumber: Value(acc.accountNumber),
+            updatedAt: Value(DateTime.now()),
+          ));
+        }
+      }
+    });
+  }
+
   Future<BusinessProfile?> getBusinessProfile() {
     return (select(businessProfiles)..limit(1)).getSingleOrNull();
   }
 
   Future<int> upsertBusinessProfile(BusinessProfilesCompanion data) async {
     final existing = await getBusinessProfile();
-    if (existing == null) return into(businessProfiles).insert(data);
-    return (update(businessProfiles)..where((t) => t.id.equals(existing.id)))
+    if (existing == null) {
+      return into(businessProfiles).insert(data);
+    }
+    await (update(businessProfiles)..where((t) => t.id.equals(existing.id)))
         .write(data.copyWith(updatedAt: Value(DateTime.now())));
+    return existing.id;
   }
 
   Future<List<Client>> getAllClients() {
     return (select(clients)..orderBy([(t) => OrderingTerm.asc(t.name)])).get();
   }
 
-  Future<List<Client>> searchClients(String query) {
-    final q = '%${query.toLowerCase()}%';
-    return (select(clients)
-          ..where((t) =>
-              t.name.lower().like(q) |
-              t.email.lower().like(q) |
-              t.company.lower().like(q) |
-              t.phone.like(q))
-          ..orderBy([(t) => OrderingTerm.asc(t.name)]))
-        .get();
-  }
-
   Future<Client?> getClient(String id) {
     return (select(clients)..where((t) => t.id.equals(id))).getSingleOrNull();
   }
 
-  Future<void> upsertClient(ClientsCompanion data) {
-    return into(clients).insertOnConflictUpdate(data);
+  Future<void> upsertClient(ClientsCompanion client) {
+    return into(clients).insertOnConflictUpdate(client);
   }
 
-  Future<bool> deleteClientIfUnused(String id) async {
-    final linkedInv =
-        await (select(invoices)..where((t) => t.clientId.equals(id))).get();
-    if (linkedInv.isNotEmpty) return false;
-    final linkedOrd =
-        await (select(orders)..where((t) => t.clientId.equals(id))).get();
-    if (linkedOrd.isNotEmpty) return false;
-    await (delete(clients)..where((t) => t.id.equals(id))).go();
-    return true;
-  }
-
-  Future<int> countInvoicesForClient(String clientId) async {
-    final rows = await (select(invoices)
-          ..where((t) => t.clientId.equals(clientId)))
-        .get();
-    return rows.length;
-  }
-
-  Future<List<Service>> getActiveServices() {
-    return (select(services)
-          ..where((t) => t.active.equals(true))
-          ..orderBy([(t) => OrderingTerm.asc(t.sortOrder)]))
-        .get();
-  }
-
-  Future<List<Service>> getAllServices() {
-    return (select(services)
-          ..orderBy([(t) => OrderingTerm.asc(t.sortOrder)]))
-        .get();
-  }
-
-  Future<void> upsertService({
-    required String name,
-    String? id,
-    int sortOrder = 0,
-    bool active = true,
-  }) async {
-    final trimmed = name.trim();
-    if (trimmed.isEmpty) return;
-    final key = normalizeNameKey(trimmed);
-    final existing = await (select(services)
-          ..where((t) => t.nameKey.equals(key)))
-        .getSingleOrNull();
-    if (existing != null) {
-      await (update(services)..where((t) => t.id.equals(existing.id))).write(
-        ServicesCompanion(
-          name: Value(trimmed),
-          nameKey: Value(key),
-          sortOrder: Value(sortOrder),
-          active: Value(active),
-          updatedAt: Value(DateTime.now()),
-        ),
-      );
-      return;
-    }
-    await into(services).insert(ServicesCompanion.insert(
-      id: id ?? const Uuid().v4(),
-      name: trimmed,
-      nameKey: key,
-      sortOrder: Value(sortOrder),
-      active: Value(active),
-    ));
-  }
-
-  Future<void> setServiceActive(String id, bool active) {
-    return (update(services)..where((t) => t.id.equals(id))).write(
-      ServicesCompanion(
-        active: Value(active),
-        updatedAt: Value(DateTime.now()),
-      ),
-    );
-  }
-
-  Future<int> countActiveCatalogForService(String serviceId) async {
-    final rows = await (select(catalogItems)
-          ..where((t) =>
-              t.serviceId.equals(serviceId) & t.active.equals(true)))
-        .get();
-    return rows.length;
-  }
-
-  Future<int> countZeroPriceActiveCatalog() async {
-    final rows = await (select(catalogItems)
-          ..where((t) => t.active.equals(true) & t.unitPrice.equals(0)))
-        .get();
-    return rows.length;
-  }
-
-  Future<List<CatalogItem>> getActiveCatalog() {
-    return (select(catalogItems)
-          ..where((t) => t.active.equals(true))
-          ..orderBy([
-            (t) => OrderingTerm.asc(t.sortOrder),
-            (t) => OrderingTerm.asc(t.name),
-          ]))
-        .get();
-  }
-
-  Future<List<CatalogItem>> getPricedActiveCatalog() {
-    return (select(catalogItems)
-          ..where(
-              (t) => t.active.equals(true) & t.unitPrice.isBiggerThanValue(0))
-          ..orderBy([
-            (t) => OrderingTerm.asc(t.sortOrder),
-            (t) => OrderingTerm.asc(t.name),
-          ]))
-        .get();
-  }
-
-  Future<List<CatalogItem>> getAllCatalog() {
-    return (select(catalogItems)
-          ..orderBy([
-            (t) => OrderingTerm.asc(t.sortOrder),
-            (t) => OrderingTerm.asc(t.name),
-          ]))
-        .get();
-  }
-
-  Future<void> upsertCatalogItem({
-    required String name,
-    required String serviceId,
-    required double unitPrice,
-    String? id,
-    int sortOrder = 0,
-    bool active = true,
-  }) async {
-    final trimmed = name.trim();
-    if (trimmed.isEmpty) return;
-    final key = normalizeNameKey(trimmed);
-    final existing = await (select(catalogItems)
-          ..where((t) =>
-              t.nameKey.equals(key) & t.serviceId.equals(serviceId)))
-        .getSingleOrNull();
-    if (existing != null) {
-      await (update(catalogItems)..where((t) => t.id.equals(existing.id)))
-          .write(CatalogItemsCompanion(
-        name: Value(trimmed),
-        nameKey: Value(key),
-        unitPrice: Value(unitPrice),
-        active: Value(active),
-        sortOrder: Value(sortOrder),
-        updatedAt: Value(DateTime.now()),
-      ));
-      return;
-    }
-    await into(catalogItems).insert(CatalogItemsCompanion.insert(
-      id: id ?? const Uuid().v4(),
-      name: trimmed,
-      nameKey: key,
-      serviceId: serviceId,
-      unitPrice: Value(unitPrice),
-      active: Value(active),
-      sortOrder: Value(sortOrder),
-    ));
-  }
-
-  Future<void> setCatalogItemActive(String id, bool active) {
-    return (update(catalogItems)..where((t) => t.id.equals(id))).write(
-      CatalogItemsCompanion(
-        active: Value(active),
-        updatedAt: Value(DateTime.now()),
-      ),
-    );
-  }
-
-  Future<void> updateCatalogPrice(String id, double unitPrice) {
-    return (update(catalogItems)..where((t) => t.id.equals(id))).write(
-      CatalogItemsCompanion(
-        unitPrice: Value(unitPrice),
-        updatedAt: Value(DateTime.now()),
-      ),
-    );
-  }
-
-  Future<List<Order>> getAllOrders() {
-    return (select(orders)
-          ..orderBy([(t) => OrderingTerm.desc(t.dropoffAt)]))
-        .get();
-  }
-
-  Future<List<Order>> getOrdersByWorkflow(String status) {
-    return (select(orders)
-          ..where((t) => t.workflowStatus.equals(status))
-          ..orderBy([(t) => OrderingTerm.desc(t.dropoffAt)]))
-        .get();
-  }
-
-  Future<Order?> getOrder(String id) {
-    return (select(orders)..where((t) => t.id.equals(id))).getSingleOrNull();
-  }
-
-  Future<Order?> getOrderByTag(String tag) {
-    return (select(orders)..where((t) => t.tagNumber.equals(tag)))
-        .getSingleOrNull();
-  }
-
-  Future<List<OrderItem>> getOrderItems(String orderId) {
-    return (select(orderItems)
-          ..where((t) => t.orderId.equals(orderId))
-          ..orderBy([(t) => OrderingTerm.asc(t.sortOrder)]))
-        .get();
-  }
-
-  Future<String> createOrderWithTag({
-    required OrdersCompanion orderWithoutTag,
-    required List<OrderItemsCompanion> items,
-  }) async {
-    return transaction(() async {
-      final profile = await getBusinessProfile();
-      final prefix = (profile?.branchPrefix ?? 'M').trim().toUpperCase();
-      final next = profile?.nextTagNumber ?? 1;
-      final tag = '$prefix-${next.toString().padLeft(5, '0')}';
-      if (profile != null) {
-        await (update(businessProfiles)..where((t) => t.id.equals(profile.id)))
-            .write(BusinessProfilesCompanion(
-          nextTagNumber: Value(next + 1),
-          updatedAt: Value(DateTime.now()),
-        ));
-      } else {
-        await into(businessProfiles).insert(BusinessProfilesCompanion.insert(
-          companyName: 'My Laundry',
-          branchPrefix: Value(prefix),
-          nextTagNumber: const Value(2),
-        ));
-      }
-      final ord = orderWithoutTag.copyWith(tagNumber: Value(tag));
-      await into(orders).insertOnConflictUpdate(ord);
-      final orderId = ord.id.value;
-      await (delete(orderItems)..where((t) => t.orderId.equals(orderId))).go();
-      for (final item in items) {
-        await into(orderItems).insert(item.copyWith(orderId: Value(orderId)));
-      }
-      return tag;
-    });
-  }
-
-  Future<void> updateOrder(
-    OrdersCompanion order,
-    List<OrderItemsCompanion> items,
-  ) async {
-    await transaction(() async {
-      await into(orders).insertOnConflictUpdate(order);
-      final orderId = order.id.value;
-      await (delete(orderItems)..where((t) => t.orderId.equals(orderId))).go();
-      for (final item in items) {
-        await into(orderItems).insert(item);
-      }
-    });
-  }
-
-  Future<void> updateOrderWorkflow(String id, String status) {
-    return (update(orders)..where((t) => t.id.equals(id))).write(
-      OrdersCompanion(
-        workflowStatus: Value(status),
-        updatedAt: Value(DateTime.now()),
-      ),
-    );
-  }
-
-  Future<void> deleteOrder(String id) async {
-    await transaction(() async {
-      await (delete(orderPayments)..where((t) => t.orderId.equals(id))).go();
-      await (delete(orderItems)..where((t) => t.orderId.equals(id))).go();
-      await (delete(orders)..where((t) => t.id.equals(id))).go();
-    });
-  }
-
-  Future<List<OrderPayment>> getPaymentsForOrder(String orderId) {
-    return (select(orderPayments)
-          ..where((t) => t.orderId.equals(orderId))
-          ..orderBy([(t) => OrderingTerm.desc(t.paidAt)]))
-        .get();
-  }
-
-  Future<void> addOrderPayment(OrderPaymentsCompanion payment) async {
-    await transaction(() async {
-      await into(orderPayments).insert(payment);
-      await _recomputeOrderPaid(payment.orderId.value);
-    });
-  }
-
-  Future<void> deleteOrderPayment(String paymentId, String orderId) async {
-    await transaction(() async {
-      await (delete(orderPayments)..where((t) => t.id.equals(paymentId))).go();
-      await _recomputeOrderPaid(orderId);
-    });
-  }
-
-  Future<void> _recomputeOrderPaid(String orderId) async {
-    final all = await getPaymentsForOrder(orderId);
-    final paid = all.fold<double>(0, (s, p) => s + p.amount);
-    final ord = await getOrder(orderId);
-    if (ord == null) return;
-    String paymentStatus;
-    if (paid <= 0) {
-      paymentStatus = 'unpaid';
-    } else if (paid + 0.001 >= ord.total) {
-      paymentStatus = 'paid';
-    } else {
-      paymentStatus = 'partial';
-    }
-    await (update(orders)..where((t) => t.id.equals(orderId))).write(
-      OrdersCompanion(
-        amountPaid: Value(paid),
-        paymentStatus: Value(paymentStatus),
-        updatedAt: Value(DateTime.now()),
-      ),
-    );
-  }
-
-  Future<String> buildDailySummaryText({DateTime? day}) async {
-    final d = day ?? DateTime.now();
-    final start = DateTime(d.year, d.month, d.day);
-    final end = start.add(const Duration(days: 1));
-    final all = await getAllOrders();
-    final today = all
-        .where((o) => !o.dropoffAt.isBefore(start) && o.dropoffAt.isBefore(end))
-        .toList();
-    double sales = 0;
-    double paid = 0;
-    int unpaid = 0;
-    int ready = 0;
-    for (final o in today) {
-      sales += o.total;
-      paid += o.amountPaid;
-      if (o.paymentStatus != 'paid') unpaid++;
-      if (o.workflowStatus == 'ready') ready++;
-    }
-    final profile = await getBusinessProfile();
-    final name = profile?.companyName ?? 'Laundry';
-    final prefix = profile?.branchPrefix ?? 'M';
-    final symbol = profile?.currencySymbol ?? '\u20a6';
-    final buf = StringBuffer();
-    buf.writeln('$name ($prefix) - daily summary');
-    buf.writeln(
-        '${start.day.toString().padLeft(2, '0')}/${start.month.toString().padLeft(2, '0')}/${start.year}');
-    buf.writeln('Orders: ${today.length}');
-    buf.writeln('Sales: $symbol${sales.toStringAsFixed(0)}');
-    buf.writeln('Collected: $symbol${paid.toStringAsFixed(0)}');
-    buf.writeln('Unpaid orders: $unpaid');
-    buf.writeln('Ready for pickup: $ready');
-    return buf.toString();
-  }
-
-  Future<List<SavedItem>> searchSavedItems(String query) {
-    final q = query.trim().toLowerCase();
-    if (q.isEmpty) {
-      return (select(savedItems)
-            ..orderBy([
-              (t) => OrderingTerm.desc(t.timesUsed),
-              (t) => OrderingTerm.desc(t.updatedAt),
-            ])
-            ..limit(20))
-          .get();
-    }
-    return (select(savedItems)
-          ..where((t) => t.description.lower().like('%$q%'))
-          ..orderBy([
-            (t) => OrderingTerm.desc(t.timesUsed),
-            (t) => OrderingTerm.desc(t.updatedAt),
-          ])
-          ..limit(12))
-        .get();
-  }
-
-  Future<void> rememberSavedItem({
-    required String description,
-    required double unitPrice,
-  }) async {
-    final desc = description.trim();
-    if (desc.isEmpty) return;
-    final existing = await (select(savedItems)
-          ..where((t) => t.description.lower().equals(desc.toLowerCase())))
-        .getSingleOrNull();
-    if (existing != null) {
-      await (update(savedItems)..where((t) => t.id.equals(existing.id))).write(
-        SavedItemsCompanion(
-          unitPrice: Value(unitPrice),
-          timesUsed: Value(existing.timesUsed + 1),
-          updatedAt: Value(DateTime.now()),
-        ),
-      );
-    } else {
-      await into(savedItems).insert(SavedItemsCompanion.insert(
-        id: const Uuid().v4(),
-        description: desc,
-        unitPrice: Value(unitPrice),
-      ));
-    }
+  Future<void> deleteClient(String id) {
+    return (delete(clients)..where((t) => t.id.equals(id))).go();
   }
 
   Future<List<Invoice>> getAllInvoices() {
@@ -692,7 +451,12 @@ FROM order_items;
           nextInvoiceNumber: const Value(2),
         ));
       }
-      final inv = invoiceWithoutNumber.copyWith(number: Value(number));
+      var inv = invoiceWithoutNumber.copyWith(number: Value(number));
+      if (inv.payToSnapshot.present == false ||
+          inv.payToSnapshot.value == null) {
+        final snap = await buildDefaultPayToSnapshotJson();
+        inv = inv.copyWith(payToSnapshot: Value(snap));
+      }
       await into(invoices).insertOnConflictUpdate(inv);
       final invId = inv.id.value;
       await (delete(invoiceItems)..where((t) => t.invoiceId.equals(invId))).go();
@@ -768,25 +532,25 @@ FROM order_items;
   Future<void> addPayment(PaymentsCompanion payment) async {
     await transaction(() async {
       await into(payments).insert(payment);
-      await _recomputePaid(payment.invoiceId.value);
+      await _recomputeInvoicePaid(payment.invoiceId.value);
     });
   }
 
   Future<void> deletePayment(String paymentId, String invoiceId) async {
     await transaction(() async {
       await (delete(payments)..where((t) => t.id.equals(paymentId))).go();
-      await _recomputePaid(invoiceId);
+      await _recomputeInvoicePaid(invoiceId);
     });
   }
 
-  Future<void> _recomputePaid(String invoiceId) async {
+  Future<void> _recomputeInvoicePaid(String invoiceId) async {
     final all = await getPaymentsForInvoice(invoiceId);
     final paid = all.fold<double>(0, (s, p) => s + p.amount);
     final inv = await getInvoice(invoiceId);
     if (inv == null) return;
-    String status;
-    if (paid <= 0) {
-      status = inv.status == 'draft' ? 'draft' : 'sent';
+    String status = inv.status;
+    if (paid <= 0.001) {
+      if (status == 'paid' || status == 'partial') status = 'sent';
     } else if (paid + 0.001 >= inv.total) {
       status = 'paid';
     } else {
@@ -801,10 +565,206 @@ FROM order_items;
     );
   }
 
+  Future<void> rememberSavedItem({
+    required String description,
+    required double unitPrice,
+  }) async {
+    final key = description.trim();
+    if (key.isEmpty) return;
+    final existing = await (select(savedItems)
+          ..where((t) => t.description.equals(key)))
+        .getSingleOrNull();
+    if (existing != null) {
+      await (update(savedItems)..where((t) => t.id.equals(existing.id))).write(
+        SavedItemsCompanion(
+          unitPrice: Value(unitPrice),
+          timesUsed: Value(existing.timesUsed + 1),
+          updatedAt: Value(DateTime.now()),
+        ),
+      );
+    } else {
+      await into(savedItems).insert(SavedItemsCompanion.insert(
+        id: const Uuid().v4(),
+        description: key,
+        unitPrice: Value(unitPrice),
+      ));
+    }
+  }
+
+  Future<List<SavedItem>> searchSavedItems(String query) {
+    final q = '%${query.trim().toLowerCase()}%';
+    return (select(savedItems)
+          ..where((t) => t.description.lower().like(q))
+          ..orderBy([(t) => OrderingTerm.desc(t.timesUsed)]))
+        .get();
+  }
+
+  Future<List<Service>> getAllServices({bool activeOnly = false}) {
+    final q = select(services)
+      ..orderBy([(t) => OrderingTerm.asc(t.sortOrder)]);
+    if (activeOnly) {
+      q.where((t) => t.active.equals(true));
+    }
+    return q.get();
+  }
+
+  Future<void> upsertService(ServicesCompanion row) {
+    return into(services).insertOnConflictUpdate(row);
+  }
+
+  Future<List<CatalogItem>> getAllCatalog({bool activeOnly = false}) {
+    final q = select(catalogItems)
+      ..orderBy([
+        (t) => OrderingTerm.asc(t.sortOrder),
+        (t) => OrderingTerm.asc(t.name),
+      ]);
+    if (activeOnly) {
+      q.where((t) => t.active.equals(true));
+    }
+    return q.get();
+  }
+
+  Future<void> upsertCatalogItem(CatalogItemsCompanion row) {
+    return into(catalogItems).insertOnConflictUpdate(row);
+  }
+
+  Future<List<Order>> getAllOrders() {
+    return (select(orders)
+          ..orderBy([(t) => OrderingTerm.desc(t.dropoffAt)]))
+        .get();
+  }
+
+  Future<Order?> getOrder(String id) {
+    return (select(orders)..where((t) => t.id.equals(id))).getSingleOrNull();
+  }
+
+  Future<List<OrderItem>> getOrderItems(String orderId) {
+    return (select(orderItems)
+          ..where((t) => t.orderId.equals(orderId))
+          ..orderBy([(t) => OrderingTerm.asc(t.sortOrder)]))
+        .get();
+  }
+
+  Future<String> createOrderWithTag({
+    required OrdersCompanion orderWithoutTag,
+    required List<OrderItemsCompanion> items,
+  }) async {
+    return transaction(() async {
+      final profile = await getBusinessProfile();
+      final prefix = profile?.branchPrefix ?? 'M';
+      final next = profile?.nextTagNumber ?? 1;
+      final tag = '$prefix-${next.toString().padLeft(5, '0')}';
+      if (profile != null) {
+        await (update(businessProfiles)..where((t) => t.id.equals(profile.id)))
+            .write(BusinessProfilesCompanion(
+          nextTagNumber: Value(next + 1),
+          updatedAt: Value(DateTime.now()),
+        ));
+      } else {
+        await into(businessProfiles).insert(BusinessProfilesCompanion.insert(
+          companyName: 'My Business',
+          nextTagNumber: const Value(2),
+        ));
+      }
+      var ord = orderWithoutTag.copyWith(tagNumber: Value(tag));
+      if (ord.payToSnapshot.present == false ||
+          ord.payToSnapshot.value == null) {
+        final snap = await buildDefaultPayToSnapshotJson();
+        ord = ord.copyWith(payToSnapshot: Value(snap));
+      }
+      await into(orders).insertOnConflictUpdate(ord);
+      final orderId = ord.id.value;
+      await (delete(orderItems)..where((t) => t.orderId.equals(orderId))).go();
+      for (final item in items) {
+        await into(orderItems).insert(item.copyWith(orderId: Value(orderId)));
+      }
+      return tag;
+    });
+  }
+
+  Future<void> updateOrderWorkflow(String id, String workflowStatus) {
+    return (update(orders)..where((t) => t.id.equals(id))).write(
+      OrdersCompanion(
+        workflowStatus: Value(workflowStatus),
+        updatedAt: Value(DateTime.now()),
+      ),
+    );
+  }
+
+  Future<List<OrderPayment>> getPaymentsForOrder(String orderId) {
+    return (select(orderPayments)
+          ..where((t) => t.orderId.equals(orderId))
+          ..orderBy([(t) => OrderingTerm.desc(t.paidAt)]))
+        .get();
+  }
+
+  Future<void> addOrderPayment(OrderPaymentsCompanion payment) async {
+    await transaction(() async {
+      await into(orderPayments).insert(payment);
+      await _recomputeOrderPaid(payment.orderId.value);
+    });
+  }
+
+  Future<void> deleteOrderPayment(String paymentId, String orderId) async {
+    await transaction(() async {
+      await (delete(orderPayments)..where((t) => t.id.equals(paymentId))).go();
+      await _recomputeOrderPaid(orderId);
+    });
+  }
+
+  Future<void> _recomputeOrderPaid(String orderId) async {
+    final all = await getPaymentsForOrder(orderId);
+    final paid = all.fold<double>(0, (s, p) => s + p.amount);
+    final ord = await getOrder(orderId);
+    if (ord == null) return;
+    String paymentStatus;
+    if (paid <= 0.001) {
+      paymentStatus = 'unpaid';
+    } else if (paid + 0.001 >= ord.total) {
+      paymentStatus = 'paid';
+    } else {
+      paymentStatus = 'partial';
+    }
+    await (update(orders)..where((t) => t.id.equals(orderId))).write(
+      OrdersCompanion(
+        amountPaid: Value(paid),
+        paymentStatus: Value(paymentStatus),
+        updatedAt: Value(DateTime.now()),
+      ),
+    );
+  }
+
+  Future<String> buildDailySummaryText({DateTime? day}) async {
+    final d = day ?? DateTime.now();
+    final start = DateTime(d.year, d.month, d.day);
+    final end = start.add(const Duration(days: 1));
+    final profile = await getBusinessProfile();
+    final branch = profile?.branchPrefix ?? 'M';
+    final orders = await (select(this.orders)
+          ..where((t) =>
+              t.dropoffAt.isBiggerOrEqualValue(start) &
+              t.dropoffAt.isSmallerThanValue(end)))
+        .get();
+    var collected = 0.0;
+    var outstanding = 0.0;
+    for (final o in orders) {
+      collected += o.amountPaid;
+      final bal = o.total - o.amountPaid;
+      if (bal > 0.001) outstanding += bal;
+    }
+    final sym = profile?.currencySymbol ?? '₦';
+    final buf = StringBuffer();
+    buf.writeln('Daily summary — branch $branch');
+    buf.writeln('${start.day}/${start.month}/${start.year}');
+    buf.writeln('Orders: ${orders.length}');
+    buf.writeln('Collected: $sym${collected.toStringAsFixed(0)}');
+    buf.writeln('Outstanding: $sym${outstanding.toStringAsFixed(0)}');
+    return buf.toString();
+  }
+
   Future<DashboardStats> getDashboardStats() async {
     final all = await getAllInvoices();
     final clients = await getAllClients();
-    final clientMap = {for (final c in clients) c.id: c};
     final now = DateTime.now();
     final monthStart = DateTime(now.year, now.month, 1);
     double outstanding = 0;
@@ -823,44 +783,39 @@ FROM order_items;
         continue;
       }
       outstanding += remaining;
-      final isOverdue = effectiveStatus(inv, now: now) == 'overdue';
-      if (isOverdue) overdueCount++;
-      final client = clientMap[inv.clientId];
+      final status = effectiveStatus(inv, now: now);
+      if (status == 'overdue') overdueCount++;
       debtors.add(OutstandingEntry(
-        invoice: inv,
-        clientName: client?.name ?? 'Unknown',
-        clientPhone: client?.phone,
-        remaining: remaining,
-        isOverdue: isOverdue,
+        invoiceId: inv.id,
+        clientId: inv.clientId,
+        number: inv.number,
+        balance: remaining,
+        isOverdue: status == 'overdue',
       ));
     }
-    debtors.sort((a, b) {
-      final ad = a.invoice.dueDate ?? a.invoice.issueDate;
-      final bd = b.invoice.dueDate ?? b.invoice.issueDate;
-      return ad.compareTo(bd);
-    });
+    debtors.sort((a, b) => b.balance.compareTo(a.balance));
     return DashboardStats(
       outstanding: outstanding,
       paidThisMonth: paidThisMonth,
       overdueCount: overdueCount,
       invoiceCount: all.length,
       clientCount: clients.length,
-      debtors: debtors,
+      debtors: debtors.take(10).toList(),
     );
   }
 }
 
 class OutstandingEntry {
-  final Invoice invoice;
-  final String clientName;
-  final String? clientPhone;
-  final double remaining;
+  final String invoiceId;
+  final String clientId;
+  final String number;
+  final double balance;
   final bool isOverdue;
   const OutstandingEntry({
-    required this.invoice,
-    required this.clientName,
-    required this.clientPhone,
-    required this.remaining,
+    required this.invoiceId,
+    required this.clientId,
+    required this.number,
+    required this.balance,
     required this.isOverdue,
   });
 }
