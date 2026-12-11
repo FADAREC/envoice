@@ -29,12 +29,29 @@ class BusinessProfiles extends Table {
   TextColumn get currencyCode => text().withDefault(const Constant('NGN'))();
   TextColumn get currencySymbol => text().withDefault(const Constant('₦'))();
 
+  /// Legacy single-account fields (kept for migration; prefer [BankAccounts]).
   TextColumn get bankName => text().nullable()();
   TextColumn get bankAccountName => text().nullable()();
   TextColumn get bankAccountNumber => text().nullable()();
 
   DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
   DateTimeColumn get updatedAt => dateTime().withDefault(currentDateAndTime)();
+}
+
+/// Business bank accounts for Pay-to (multiple allowed).
+class BankAccounts extends Table {
+  TextColumn get id => text()();
+  TextColumn get bankName => text().withLength(min: 1, max: 120)();
+  TextColumn get accountName => text().withLength(min: 1, max: 200)();
+  /// NUBAN: exactly 10 digits.
+  TextColumn get accountNumber => text().withLength(min: 10, max: 10)();
+  BoolColumn get isDefault => boolean().withDefault(const Constant(false))();
+  IntColumn get sortOrder => integer().withDefault(const Constant(0))();
+  DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
+  DateTimeColumn get updatedAt => dateTime().withDefault(currentDateAndTime)();
+
+  @override
+  Set<Column> get primaryKey => {id};
 }
 
 class Clients extends Table {
@@ -73,6 +90,8 @@ class Invoices extends Table {
   RealColumn get amountPaid => real().withDefault(const Constant(0))();
   TextColumn get notes => text().nullable()();
   TextColumn get terms => text().nullable()();
+  /// JSON list of {bankName, accountName, accountNumber} frozen at issue time.
+  TextColumn get payToSnapshot => text().nullable()();
   DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
   DateTimeColumn get updatedAt => dateTime().withDefault(currentDateAndTime)();
 
@@ -181,6 +200,8 @@ class Orders extends Table {
   RealColumn get total => real().withDefault(const Constant(0))();
   RealColumn get amountPaid => real().withDefault(const Constant(0))();
   TextColumn get notes => text().nullable()();
+  /// JSON list of {bankName, accountName, accountNumber} frozen at drop-off.
+  TextColumn get payToSnapshot => text().nullable()();
   DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
   DateTimeColumn get updatedAt => dateTime().withDefault(currentDateAndTime)();
 
