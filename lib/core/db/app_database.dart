@@ -186,11 +186,11 @@ FROM order_items;
       final accountName = r.read<String?>('bank_account_name')?.trim() ?? '';
       final raw = r.read<String?>('bank_account_number')?.trim() ?? '';
       final number = raw.replaceAll(RegExp(r'[^0-9]'), '');
-      if (name.isNotEmpty && number.length == 10) {
+      if (name.isNotEmpty && accountName.isNotEmpty && number.length == 10) {
         await into(bankAccounts).insert(BankAccountsCompanion.insert(
           id: const Uuid().v4(),
           bankName: name,
-          accountName: accountName.isEmpty ? name : accountName,
+          accountName: accountName,
           accountNumber: number,
           isDefault: const Value(true),
           sortOrder: const Value(0),
@@ -729,35 +729,53 @@ FROM order_items;
     final d = day ?? DateTime.now();
     final start = DateTime(d.year, d.month, d.day);
     final end = start.add(const Duration(days: 1));
-    final profile = await getBusinessProfile();
-    final branch = profile?.branchPrefix ?? 'M';
-    final orders = await (select(this.orders)
-          ..where((t) =>
-              t.dropoffAt.isBiggerOrEqualValue(start) &
-              t.dropoffAt.isSmallerThanValue(end)))
-        .get();
-    var collected = 0.0;
-    var outstanding = 0.0;
-    for (final o in orders) {
-      collected += o.amountPaid;
-      final bal = o.total - o.amountPaid;
-      if (bal > 0.001) outstanding += bal;
+    final all = await getAllOrders();
+    final today = all
+        .where((o) => !o.dropoffAt.isBefore(start) && o.dropoffAt.isBefore(end))
+        .toList();
+    double sales = 0;
+    double paid = 0;
+    int unpaid = 0;
+    int ready = 0;
+    for (final o in today) {
+      sales += o.total;
+      paid += o.amountPaid;
+      if (o.paymentStatus != 'paid') unpaid++;
+      if (o.workflowStatus == 'ready') ready++;
     }
-    final sym = profile?.currencySymbol ?? '₦';
+    final profile = await getBusinessProfile();
+    final name = profile?.companyName ?? 'Laundry';
+    final prefix = profile?.branchPrefix ?? 'M';
+    final symbol = profile?.currencySymbol ?? '\u20a6';
     final buf = StringBuffer();
-    buf.writeln('Daily summary — branch $branch');
-    buf.writeln('${start.day}/${start.month}/${start.year}');
-    buf.writeln('Orders: ${orders.length}');
-    buf.writeln('Collected: $sym${collected.toStringAsFixed(0)}');
-    buf.writeln('Outstanding: $sym${outstanding.toStringAsFixed(0)}');
+    buf.writeln('$name ($prefix) - daily summary');
+    buf.writeln(
+        '${start.day.toString().padLeft(2, '0')}/${start.month.toString().padLeft(2, '0')}/${start.year}');
+    buf.writeln('Orders: ${today.length}');
+    buf.writeln('Sales: $symbol${sales.toStringAsFixed(0)}');
+    buf.writeln('Collected: $symbol${paid.toStringAsFixed(0)}');
+    buf.writeln('Unpaid orders: $unpaid');
+    buf.writeln('Ready for pickup: $ready');
     return buf.toString();
   }
 
   Future<List<SavedItem>> searchSavedItems(String query) {
-    final q = '%${query.toLowerCase()}%';
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) {
+      return (select(savedItems)
+            ..orderBy([
+              (t) => OrderingTerm.desc(t.timesUsed),
+              (t) => OrderingTerm.desc(t.updatedAt),
+            ])
+            ..limit(20))
+          .get();
+    }
     return (select(savedItems)
-          ..where((t) => t.description.lower().like(q))
-          ..orderBy([(t) => OrderingTerm.desc(t.timesUsed)])
+          ..where((t) => t.description.lower().like('%$q%'))
+          ..orderBy([
+            (t) => OrderingTerm.desc(t.timesUsed),
+            (t) => OrderingTerm.desc(t.updatedAt),
+          ])
           ..limit(12))
         .get();
   }
@@ -766,10 +784,10 @@ FROM order_items;
     required String description,
     required double unitPrice,
   }) async {
-    final d = description.trim();
-    if (d.isEmpty) return;
+    final desc = description.trim();
+    if (desc.isEmpty) return;
     final existing = await (select(savedItems)
-          ..where((t) => t.description.equals(d)))
+          ..where((t) => t.description.lower().equals(desc.toLowerCase())))
         .getSingleOrNull();
     if (existing != null) {
       await (update(savedItems)..where((t) => t.id.equals(existing.id))).write(
@@ -782,7 +800,7 @@ FROM order_items;
     } else {
       await into(savedItems).insert(SavedItemsCompanion.insert(
         id: const Uuid().v4(),
-        description: d,
+        description: desc,
         unitPrice: Value(unitPrice),
       ));
     }
@@ -950,6 +968,7 @@ FROM order_items;
   Future<DashboardStats> getDashboardStats() async {
     final all = await getAllInvoices();
     final clients = await getAllClients();
+    final clientMap = {for (final c in clients) c.id: c};
     final now = DateTime.now();
     final monthStart = DateTime(now.year, now.month, 1);
     double outstanding = 0;
@@ -968,39 +987,44 @@ FROM order_items;
         continue;
       }
       outstanding += remaining;
-      final status = effectiveStatus(inv, now: now);
-      if (status == 'overdue') overdueCount++;
+      final isOverdue = effectiveStatus(inv, now: now) == 'overdue';
+      if (isOverdue) overdueCount++;
+      final client = clientMap[inv.clientId];
       debtors.add(OutstandingEntry(
-        invoiceId: inv.id,
-        clientId: inv.clientId,
-        number: inv.number,
-        balance: remaining,
-        isOverdue: status == 'overdue',
+        invoice: inv,
+        clientName: client?.name ?? 'Unknown',
+        clientPhone: client?.phone,
+        remaining: remaining,
+        isOverdue: isOverdue,
       ));
     }
-    debtors.sort((a, b) => b.balance.compareTo(a.balance));
+    debtors.sort((a, b) {
+      final ad = a.invoice.dueDate ?? a.invoice.issueDate;
+      final bd = b.invoice.dueDate ?? b.invoice.issueDate;
+      return ad.compareTo(bd);
+    });
     return DashboardStats(
       outstanding: outstanding,
       paidThisMonth: paidThisMonth,
       overdueCount: overdueCount,
       invoiceCount: all.length,
       clientCount: clients.length,
-      debtors: debtors.take(10).toList(),
+      debtors: debtors,
     );
   }
 }
 
 class OutstandingEntry {
-  final String invoiceId;
-  final String clientId;
-  final String number;
-  final double balance;
+  final Invoice invoice;
+  final String clientName;
+  final String? clientPhone;
+  final double remaining;
   final bool isOverdue;
   const OutstandingEntry({
-    required this.invoiceId,
-    required this.clientId,
-    required this.number,
-    required this.balance,
+    required this.invoice,
+    required this.clientName,
+    required this.clientPhone,
+    required this.remaining,
     required this.isOverdue,
   });
 }
