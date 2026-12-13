@@ -9,8 +9,7 @@ import '../../core/utils/money.dart';
 import '../invoices/invoice_detail_page.dart';
 import '../invoices/invoices_page.dart';
 import '../clients/clients_page.dart';
-import '../orders/dropoff_page.dart';
-import '../orders/orders_page.dart';
+import '../invoices/invoice_editor_page.dart';
 
 final dashboardStatsProvider = FutureProvider<DashboardStats>((ref) async {
   final db = ref.watch(databaseProvider);
@@ -65,7 +64,7 @@ class DashboardPage extends ConsumerWidget {
                       ),
                       _CircleButton(
                         icon: Icons.add,
-                        onTap: () => _newDropoff(context, ref),
+                        onTap: () => _newInvoice(context, ref),
                       ),
                     ],
                   ),
@@ -96,7 +95,7 @@ class DashboardPage extends ConsumerWidget {
                   ),
                   data: (stats) => _Body(
                     stats: stats,
-                    onNewDropoff: () => _newDropoff(context, ref),
+                    onNewInvoice: () => _newInvoice(context, ref),
                     onOpenInvoice: (id) async {
                       await Navigator.of(context).push(
                         MaterialPageRoute(
@@ -116,24 +115,24 @@ class DashboardPage extends ConsumerWidget {
     );
   }
 
-  Future<void> _newDropoff(BuildContext context, WidgetRef ref) async {
+  Future<void> _newInvoice(BuildContext context, WidgetRef ref) async {
     HapticFeedback.mediumImpact();
     await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const DropoffPage()),
+      MaterialPageRoute(builder: (_) => const InvoiceEditorPage()),
     );
     ref.invalidate(dashboardStatsProvider);
-    ref.invalidate(ordersProvider);
+    ref.invalidate(invoicesProvider);
   }
 }
 
 class _Body extends StatelessWidget {
   final DashboardStats stats;
-  final VoidCallback onNewDropoff;
+  final VoidCallback onNewInvoice;
   final Future<void> Function(String invoiceId) onOpenInvoice;
 
   const _Body({
     required this.stats,
-    required this.onNewDropoff,
+    required this.onNewInvoice,
     required this.onOpenInvoice,
   });
 
@@ -158,24 +157,23 @@ class _Body extends StatelessWidget {
             style: Theme.of(context).textTheme.displayLarge?.copyWith(
                   fontSize: 40,
                   letterSpacing: -1.0,
-                  fontWeight: FontWeight.w700,
                 ),
           ),
-          const SizedBox(height: 28),
+          const SizedBox(height: 20),
           Row(
             children: [
               Expanded(
-                child: _Metric(
+                child: _StatTile(
                   label: 'Paid this month',
                   value: formatMoney(stats.paidThisMonth),
                 ),
               ),
-              Container(width: 0.5, height: 44, color: AppColors.hairline),
+              const SizedBox(width: 12),
               Expanded(
-                child: _Metric(
+                child: _StatTile(
                   label: 'Overdue',
                   value: stats.overdueCount.toString(),
-                  valueColor: stats.overdueCount > 0 ? AppColors.danger : null,
+                  danger: stats.overdueCount > 0,
                 ),
               ),
             ],
@@ -218,9 +216,9 @@ class _Body extends StatelessWidget {
           const SizedBox(height: 14),
           _ActionRow(
             icon: Icons.add_circle_outline,
-            title: 'New drop-off',
-            subtitle: 'Customer, items, tag in under a minute',
-            onTap: onNewDropoff,
+            title: 'New invoice',
+            subtitle: 'Client, line items, PDF in under a minute',
+            onTap: onNewInvoice,
           ),
           const SizedBox(height: 10),
           _ActionRow(
@@ -252,7 +250,7 @@ class _Body extends StatelessWidget {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    'Set prices in Settings, add a customer, then start a drop-off. Tag number is assigned automatically.',
+                    'Add a client, create an invoice with line items, then preview and share the PDF.',
                     style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                           color: AppColors.secondary,
                           height: 1.45,
@@ -289,93 +287,121 @@ class _Body extends StatelessWidget {
 
 class _DebtorRow extends StatelessWidget {
   final OutstandingEntry entry;
-  final VoidCallback onTap;
+  final Future<void> Function() onTap;
 
   const _DebtorRow({required this.entry, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
     final inv = entry.invoice;
-    final due = inv.dueDate != null
-        ? ' · due ' + _fmt(inv.dueDate!)
-        : '';
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: () {
-          HapticFeedback.selectionClick();
-          onTap();
-        },
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Material(
+        color: AppColors.fill,
         borderRadius: BorderRadius.circular(12),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 12),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      entry.clientName,
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      inv.number + due,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: entry.isOverdue
-                                ? AppColors.danger
-                                : AppColors.secondary,
-                          ),
-                    ),
-                  ],
+        child: InkWell(
+          onTap: () {
+            HapticFeedback.selectionClick();
+            onTap();
+          },
+          borderRadius: BorderRadius.circular(12),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        entry.clientName,
+                        style: Theme.of(context).textTheme.titleSmall,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        inv.number +
+                            (entry.isOverdue ? ' · overdue' : ''),
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: entry.isOverdue
+                                  ? AppColors.danger
+                                  : AppColors.secondary,
+                            ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              Text(
-                formatMoney(entry.remaining, symbol: inv.currencySymbol),
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                      color: entry.isOverdue ? AppColors.danger : AppColors.ink,
-                    ),
-              ),
-              const SizedBox(width: 4),
-              const Icon(Icons.chevron_right, size: 18, color: AppColors.tertiary),
-            ],
+                Text(
+                  formatMoney(entry.balance),
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ],
+            ),
           ),
         ),
       ),
     );
   }
-
-  String _fmt(DateTime d) =>
-      d.day.toString().padLeft(2, '0') + '/' + d.month.toString().padLeft(2, '0');
 }
 
-class _Metric extends StatelessWidget {
+class _StatTile extends StatelessWidget {
   final String label;
   final String value;
-  final Color? valueColor;
+  final bool danger;
 
-  const _Metric({
+  const _StatTile({
     required this.label,
     required this.value,
-    this.valueColor,
+    this.danger = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.fill,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            value,
+            style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                  color: danger ? AppColors.danger : AppColors.black,
+                ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CountCard extends StatelessWidget {
+  final String label;
+  final String value;
+
+  const _CountCard({required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.fill,
+        borderRadius: BorderRadius.circular(12),
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(label, style: Theme.of(context).textTheme.bodySmall),
-          const SizedBox(height: 4),
-          Text(
-            value,
-            style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                  color: valueColor ?? AppColors.ink,
-                ),
-          ),
+          const SizedBox(height: 6),
+          Text(value, style: Theme.of(context).textTheme.headlineSmall),
         ],
       ),
     );
@@ -399,56 +425,33 @@ class _ActionRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return Material(
       color: AppColors.fill,
-      borderRadius: BorderRadius.circular(14),
+      borderRadius: BorderRadius.circular(12),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(12),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
           child: Row(
             children: [
-              Icon(icon, size: 22, color: AppColors.ink),
-              const SizedBox(width: 14),
+              Icon(icon, size: 22, color: AppColors.black),
+              const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(title, style: Theme.of(context).textTheme.titleMedium),
+                    Text(title, style: Theme.of(context).textTheme.titleSmall),
                     const SizedBox(height: 2),
-                    Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
+                    Text(
+                      subtitle,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
                   ],
                 ),
               ),
-              const Icon(Icons.chevron_right, size: 20, color: AppColors.tertiary),
+              const Icon(Icons.chevron_right, color: AppColors.tertiary),
             ],
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _CountCard extends StatelessWidget {
-  final String label;
-  final String value;
-
-  const _CountCard({required this.label, required this.value});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        border: Border.all(color: AppColors.hairline, width: 0.5),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label, style: Theme.of(context).textTheme.bodySmall),
-          const SizedBox(height: 6),
-          Text(value, style: Theme.of(context).textTheme.headlineMedium),
-        ],
       ),
     );
   }
@@ -463,7 +466,7 @@ class _CircleButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: AppColors.black,
+      color: AppColors.fill,
       shape: const CircleBorder(),
       child: InkWell(
         customBorder: const CircleBorder(),
@@ -471,7 +474,7 @@ class _CircleButton extends StatelessWidget {
         child: SizedBox(
           width: 40,
           height: 40,
-          child: Icon(icon, size: 22, color: AppColors.white),
+          child: Icon(icon, size: 22, color: AppColors.black),
         ),
       ),
     );
