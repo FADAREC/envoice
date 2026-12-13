@@ -310,23 +310,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
             ),
             const SizedBox(height: 28),
-            Text('Laundry', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            Text(
-              'Services, prices, and branch tag prefix for drop-off.',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            const SizedBox(height: 12),
-            OutlinedButton(
-              onPressed: () async {
-                await Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const LaundrySetupPage()),
-                );
-                ref.invalidate(businessProfileProvider);
-              },
-              child: const Text('Services and prices'),
-            ),
-            const SizedBox(height: 28),
             Text('Security', style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 8),
             Text(
