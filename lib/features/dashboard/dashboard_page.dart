@@ -9,8 +9,7 @@ import '../../core/utils/money.dart';
 import '../invoices/invoice_detail_page.dart';
 import '../invoices/invoices_page.dart';
 import '../clients/clients_page.dart';
-import '../orders/dropoff_page.dart';
-import '../orders/orders_page.dart';
+import '../invoices/invoice_editor_page.dart';
 
 final dashboardStatsProvider = FutureProvider<DashboardStats>((ref) async {
   final db = ref.watch(databaseProvider);
@@ -65,7 +64,7 @@ class DashboardPage extends ConsumerWidget {
                       ),
                       _CircleButton(
                         icon: Icons.add,
-                        onTap: () => _newDropoff(context, ref),
+                        onTap: () => _newInvoice(context, ref),
                       ),
                     ],
                   ),
@@ -96,7 +95,7 @@ class DashboardPage extends ConsumerWidget {
                   ),
                   data: (stats) => _Body(
                     stats: stats,
-                    onNewDropoff: () => _newDropoff(context, ref),
+                    onNewInvoice: () => _newInvoice(context, ref),
                     onOpenInvoice: (id) async {
                       await Navigator.of(context).push(
                         MaterialPageRoute(
@@ -116,24 +115,24 @@ class DashboardPage extends ConsumerWidget {
     );
   }
 
-  Future<void> _newDropoff(BuildContext context, WidgetRef ref) async {
+  Future<void> _newInvoice(BuildContext context, WidgetRef ref) async {
     HapticFeedback.mediumImpact();
     await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const DropoffPage()),
+      MaterialPageRoute(builder: (_) => const InvoiceEditorPage()),
     );
     ref.invalidate(dashboardStatsProvider);
-    ref.invalidate(ordersProvider);
+    ref.invalidate(invoicesProvider);
   }
 }
 
 class _Body extends StatelessWidget {
   final DashboardStats stats;
-  final VoidCallback onNewDropoff;
+  final VoidCallback onNewInvoice;
   final Future<void> Function(String invoiceId) onOpenInvoice;
 
   const _Body({
     required this.stats,
-    required this.onNewDropoff,
+    required this.onNewInvoice,
     required this.onOpenInvoice,
   });
 
@@ -218,9 +217,9 @@ class _Body extends StatelessWidget {
           const SizedBox(height: 14),
           _ActionRow(
             icon: Icons.add_circle_outline,
-            title: 'New drop-off',
-            subtitle: 'Customer, items, tag in under a minute',
-            onTap: onNewDropoff,
+            title: 'New invoice',
+            subtitle: 'Client, line items, PDF in under a minute',
+            onTap: onNewInvoice,
           ),
           const SizedBox(height: 10),
           _ActionRow(
@@ -252,7 +251,7 @@ class _Body extends StatelessWidget {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    'Set prices in Settings, add a customer, then start a drop-off. Tag number is assigned automatically.',
+                    'Add a client, create an invoice with line items, then preview and share the PDF.',
                     style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                           color: AppColors.secondary,
                           height: 1.45,
