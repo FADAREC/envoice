@@ -173,9 +173,18 @@ class _InvoiceEditorPageState extends ConsumerState<InvoiceEditorPage> {
       for (var i = 0; i < _items.length; i++) {
         final item = _items[i];
         if (item.description.text.trim().isEmpty) continue;
-        // Guard against nonsense quantities/prices
-        final qty = item.quantityValue < 0 ? 0.0 : item.quantityValue;
-        final price = item.unitPriceValue < 0 ? 0.0 : item.unitPriceValue;
+        final qty = item.quantityValue;
+        final price = item.unitPriceValue;
+        final lineErr = validateLineItem(quantity: qty, unitPrice: price);
+        if (lineErr != null) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text(lineErr)),
+            );
+          }
+          setState(() => _saving = false);
+          return;
+        }
         itemCompanions.add(InvoiceItemsCompanion(
           id: Value(_uuid.v4()),
           invoiceId: Value(id),
