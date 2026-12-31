@@ -7,6 +7,7 @@ import 'core/db/database_provider.dart';
 import 'core/security/app_lock.dart';
 import 'features/shell/app_shell.dart';
 import 'features/security/lock_screen.dart';
+import 'features/onboarding/onboarding_page.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -44,12 +45,13 @@ class _EnvoiceAppState extends ConsumerState<EnvoiceApp>
   bool _checking = true;
   bool _locked = false;
   bool _unlockedThisSession = false;
+  bool _needsOnboarding = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _checkLock();
+    _bootstrap();
   }
 
   @override
@@ -60,11 +62,6 @@ class _EnvoiceAppState extends ConsumerState<EnvoiceApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Re-lock when app goes to background if lock is enabled.
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive) {
-      // Mark for re-lock on resume without flashing lock during transitions.
-    }
     if (state == AppLifecycleState.resumed) {
       _onResume();
     }
@@ -81,11 +78,14 @@ class _EnvoiceAppState extends ConsumerState<EnvoiceApp>
     }
   }
 
-  Future<void> _checkLock() async {
+  Future<void> _bootstrap() async {
     final enabled = await AppLock().isLockEnabled();
+    final db = ref.read(databaseProvider);
+    final setup = await isBusinessSetupComplete(db);
     if (!mounted) return;
     setState(() {
       _locked = enabled;
+      _needsOnboarding = !setup;
       _checking = false;
       if (!enabled) _unlockedThisSession = true;
     });
@@ -98,30 +98,41 @@ class _EnvoiceAppState extends ConsumerState<EnvoiceApp>
     });
   }
 
+  void _onOnboardingFinished() {
+    setState(() => _needsOnboarding = false);
+  }
+
   @override
   Widget build(BuildContext context) {
     ref.watch(databaseProvider);
+
+    Widget home;
+    if (_checking) {
+      home = const Scaffold(
+        body: Center(
+          child: SizedBox(
+            width: 22,
+            height: 22,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              color: AppColors.black,
+            ),
+          ),
+        ),
+      );
+    } else if (_locked) {
+      home = LockScreen(onUnlocked: _onUnlocked);
+    } else if (_needsOnboarding) {
+      home = OnboardingPage(onFinished: _onOnboardingFinished);
+    } else {
+      home = const AppShell();
+    }
 
     return MaterialApp(
       title: 'Envoice',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light,
-      home: _checking
-          ? const Scaffold(
-              body: Center(
-                child: SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: AppColors.black,
-                  ),
-                ),
-              ),
-            )
-          : _locked
-              ? LockScreen(onUnlocked: _onUnlocked)
-              : const AppShell(),
+      home: home,
       builder: (context, child) {
         return MediaQuery(
           data: MediaQuery.of(context).copyWith(
