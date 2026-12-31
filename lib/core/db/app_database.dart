@@ -830,6 +830,10 @@ FROM order_items;
         .get();
   }
 
+  Future<List<InvoiceItem>> getAllInvoiceItems() {
+    return select(invoiceItems).get();
+  }
+
   Future<String> createInvoiceWithNumber({
     required InvoicesCompanion invoiceWithoutNumber,
     required List<InvoiceItemsCompanion> items,
