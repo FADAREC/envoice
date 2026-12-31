@@ -11,6 +11,7 @@ import '../../core/widgets/status_badge.dart';
 import '../dashboard/dashboard_page.dart';
 import 'invoice_editor_page.dart';
 import 'invoice_detail_page.dart';
+import '../reports/reports_page.dart';
 
 class InvoiceListItem {
   final Invoice invoice;
@@ -63,6 +64,16 @@ class _InvoicesPageState extends ConsumerState<InvoicesPage> {
                       'Invoices',
                       style: Theme.of(context).textTheme.displayLarge,
                     ),
+                  ),
+                  IconButton(
+                    onPressed: () {
+                      HapticFeedback.selectionClick();
+                      Navigator.of(context).push(
+                        MaterialPageRoute(builder: (_) => const ReportsPage()),
+                      );
+                    },
+                    icon: const Icon(Icons.bar_chart_rounded, size: 26),
+                    color: AppColors.black,
                   ),
                   IconButton(
                     onPressed: () => _create(context),
