@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/db/database_provider.dart';
 import '../../core/db/app_database.dart';
 import '../../core/theme/app_theme.dart';
+import '../settings/logo_pick.dart';
 
 const _kWalkthroughDone = 'envoice_walkthrough_done_v1';
 
@@ -45,6 +48,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage> {
   final _email = TextEditingController();
   int _index = 0;
   bool _saving = false;
+  String? _logoPath;
 
   static const _tips = [
     (
@@ -88,6 +92,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage> {
         companyName: Value(name),
         phone: Value(_phone.text.trim().isEmpty ? null : _phone.text.trim()),
         email: Value(_email.text.trim().isEmpty ? null : _email.text.trim()),
+        logoPath: Value(_logoPath),
         updatedAt: Value(DateTime.now()),
       ));
       HapticFeedback.mediumImpact();
@@ -191,6 +196,48 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage> {
           decoration: const InputDecoration(
             labelText: 'Email (optional)',
           ),
+        ),
+        const SizedBox(height: 20),
+        Text('Logo (optional)', style: Theme.of(context).textTheme.titleSmall),
+        const SizedBox(height: 8),
+        Text(
+          'Shows on invoices and receipts. You can change it later in Settings.',
+          style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: AppColors.secondary,
+              ),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            if (_logoPath != null)
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.file(
+                  File(_logoPath!),
+                  width: 56,
+                  height: 56,
+                  fit: BoxFit.cover,
+                ),
+              )
+            else
+              Container(
+                width: 56,
+                height: 56,
+                decoration: BoxDecoration(
+                  color: AppColors.fill,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Icon(Icons.storefront_outlined),
+              ),
+            const SizedBox(width: 12),
+            TextButton(
+              onPressed: () async {
+                final path = await pickAndStoreLogo(previousPath: _logoPath);
+                if (path != null) setState(() => _logoPath = path);
+              },
+              child: Text(_logoPath == null ? 'Add logo' : 'Change logo'),
+            ),
+          ],
         ),
         const SizedBox(height: 32),
         SizedBox(
